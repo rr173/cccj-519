@@ -1,9 +1,11 @@
 import enum
+import glob
 import io
 from logging import getLogger
 import os
 import platform
-from typing import Union, Tuple, Optional
+import threading
+from typing import Dict, Optional, Tuple, Union
 
 import cachetools
 import rwlock
@@ -97,15 +99,19 @@ class FakeCache:
 
 class FileMemory:
 
-    __slots__ = ['_filename', '_tree_conf', '_lock', '_cache', '_fd',
-                 '_dir_fd', '_wal', 'last_page', '_freelist_start_page',
-                 '_root_node_page']
+    __slots__ = ['_filename', '_tree_conf', '_lock', '_fd_lock', '_cache',
+                 '_fd', '_dir_fd', '_wal', 'last_page',
+                 '_freelist_start_page', '_root_node_page', '_registry_roots',
+                 '_snapshots', '_segments', '_next_segment_id']
 
     def __init__(self, filename: str, tree_conf: TreeConf,
                  cache_size: int=512):
         self._filename = filename
         self._tree_conf = tree_conf
         self._lock = rwlock.RWLock()
+        # Serializes concurrent seek+read/seek+write sequences on the tree
+        # file descriptor
+        self._fd_lock = threading.Lock()
 
         if cache_size == 0:
             self._cache = FakeCache()
@@ -114,9 +120,20 @@ class FileMemory:
 
         self._fd, self._dir_fd = open_file_in_dir(filename)
 
+        # Open snapshots (consistent read transactions) and the retired WAL
+        # segments kept around for them
+        self._snapshots = list()
+        self._segments = dict()
+        self._next_segment_id = 0
+
+        # Root pages of the barcode registry trees ('b2s': barcode -> sample,
+        # 's2b': sample -> barcode), 0 means the tree does not exist yet
+        self._registry_roots = {'b2s': 0, 's2b': 0}
+
         self._wal = WAL(filename, tree_conf.page_size)
         if self._wal.needs_recovery:
             self.perform_checkpoint(reopen_wal=True)
+        self._delete_stale_segments()
 
         # Get the next available page
         self._fd.seek(0, io.SEEK_END)
@@ -127,7 +144,7 @@ class FileMemory:
         # Todo: Remove this, it should only be in Tree
         self._root_node_page = 0
 
-    def get_node(self, page: int):
+    def get_node(self, page: int, tree_conf: Optional[TreeConf]=None):
         """Get a node from storage.
 
         The cache is not there to prevent hitting the disk, the OS is already
@@ -138,16 +155,20 @@ class FileMemory:
         Since we have at most a single writer we can write to cache on
         `set_node` if we invalidate the cache when a transaction is rolled
         back.
+
+        `tree_conf` defaults to the main tree configuration, registry trees
+        pass their own.
         """
         node = self._cache.get(page)
         if node is not None:
             return node
 
-        data = self._wal.get_page(page)
+        data = self._wal.get_page(page) if self._wal is not None else None
         if not data:
             data = self._read_page(page)
 
-        node = Node.from_page_data(self._tree_conf, data=data, page=page)
+        node = Node.from_page_data(tree_conf or self._tree_conf,
+                                   data=data, page=page)
         self._cache[node.page] = node
         return node
 
@@ -183,14 +204,17 @@ class FileMemory:
                 self._lock.writer_lock.acquire()
 
             def __exit__(self2, exc_type, exc_val, exc_tb):
-                if exc_type:
-                    # When an error happens in the middle of a write
-                    # transaction we must roll it back and clear the cache
-                    # because the writer may have partially modified the Nodes
-                    self._wal.rollback()
-                    self._cache.clear()
-                else:
-                    self._wal.commit()
+                if self._wal is not None:
+                    if exc_type:
+                        # When an error happens in the middle of a write
+                        # transaction we must roll it back and clear the cache
+                        # because the writer may have partially modified the
+                        # Nodes
+                        self._wal.rollback()
+                        self._cache.clear()
+                        self._restore_metadata_after_rollback()
+                    else:
+                        self._wal.commit()
                 self._lock.writer_lock.release()
 
         return WriteTransaction()
@@ -252,10 +276,12 @@ class FileMemory:
 
     # Todo: make metadata as a normal Node
     def get_metadata(self) -> tuple:
-        try:
-            data = self._read_page(0)
-        except ReachedEndOfFile:
-            raise ValueError('Metadata not set yet')
+        data = self._wal.get_page(0) if self._wal is not None else None
+        if not data:
+            try:
+                data = self._read_page(0)
+            except ReachedEndOfFile:
+                raise ValueError('Metadata not set yet')
         end_root_node_page = PAGE_REFERENCE_BYTES
         root_node_page = int.from_bytes(
             data[0:end_root_node_page], ENDIAN
@@ -280,6 +306,14 @@ class FileMemory:
         self._freelist_start_page = int.from_bytes(
             data[end_value_size:end_freelist_start_page], ENDIAN
         )
+        end_b2s_root_page = end_freelist_start_page + PAGE_REFERENCE_BYTES
+        self._registry_roots['b2s'] = int.from_bytes(
+            data[end_freelist_start_page:end_b2s_root_page], ENDIAN
+        )
+        end_s2b_root_page = end_b2s_root_page + PAGE_REFERENCE_BYTES
+        self._registry_roots['s2b'] = int.from_bytes(
+            data[end_b2s_root_page:end_s2b_root_page], ENDIAN
+        )
         self._tree_conf = TreeConf(
             page_size, order, key_size, value_size, self._tree_conf.serializer
         )
@@ -288,47 +322,138 @@ class FileMemory:
 
     def set_metadata(self, root_node_page: Optional[int],
                      tree_conf: Optional[TreeConf]):
+        """Write the metadata page through the WAL.
 
-        if root_node_page is None:
-            root_node_page = self._root_node_page
+        Going through the WAL makes metadata changes part of the enclosing
+        write transaction: they are committed and rolled back together with
+        the data they describe.
 
-        if tree_conf is None:
-            tree_conf = self._tree_conf
+        Files written before the barcode registry existed have zeros in the
+        registry root fields, which reads back as "registry not created yet".
+        """
+        if root_node_page is not None:
+            self._root_node_page = root_node_page
 
-        length = 2 * PAGE_REFERENCE_BYTES + 4 * OTHERS_BYTES
+        if tree_conf is not None:
+            self._tree_conf = tree_conf
+
+        length = 4 * PAGE_REFERENCE_BYTES + 4 * OTHERS_BYTES
         data = (
-            root_node_page.to_bytes(PAGE_REFERENCE_BYTES, ENDIAN) +
-            tree_conf.page_size.to_bytes(OTHERS_BYTES, ENDIAN) +
-            tree_conf.order.to_bytes(OTHERS_BYTES, ENDIAN) +
-            tree_conf.key_size.to_bytes(OTHERS_BYTES, ENDIAN) +
-            tree_conf.value_size.to_bytes(OTHERS_BYTES, ENDIAN) +
+            self._root_node_page.to_bytes(PAGE_REFERENCE_BYTES, ENDIAN) +
+            self._tree_conf.page_size.to_bytes(OTHERS_BYTES, ENDIAN) +
+            self._tree_conf.order.to_bytes(OTHERS_BYTES, ENDIAN) +
+            self._tree_conf.key_size.to_bytes(OTHERS_BYTES, ENDIAN) +
+            self._tree_conf.value_size.to_bytes(OTHERS_BYTES, ENDIAN) +
             self._freelist_start_page.to_bytes(PAGE_REFERENCE_BYTES, ENDIAN) +
-            bytes(tree_conf.page_size - length)
+            self._registry_roots['b2s'].to_bytes(PAGE_REFERENCE_BYTES,
+                                                 ENDIAN) +
+            self._registry_roots['s2b'].to_bytes(PAGE_REFERENCE_BYTES,
+                                                 ENDIAN) +
+            bytes(self._tree_conf.page_size - length)
         )
-        self._write_page_in_tree(0, data, fsync=True)
+        self._wal.set_page(0, data)
 
-        self._tree_conf = tree_conf
-        self._root_node_page = root_node_page
+    def _restore_metadata_after_rollback(self):
+        """Restore the in-memory metadata to the last committed state."""
+        try:
+            self.get_metadata()
+        except ValueError:
+            self._root_node_page = 0
+            self._freelist_start_page = 0
+            self._registry_roots['b2s'] = 0
+            self._registry_roots['s2b'] = 0
 
     def close(self):
+        if self._fd.closed:
+            logger.info('FileMemory is already closed')
+            return
         self.perform_checkpoint()
+        self._gc_segments()
         self._fd.close()
         if self._dir_fd is not None:
             os.close(self._dir_fd)
+            self._dir_fd = None
 
     def perform_checkpoint(self, reopen_wal=False):
+        """Merge the committed WAL frames back into the tree file.
+
+        When snapshots are open, the previous version of every overwritten
+        page is first saved into a segment (the retired WAL file, extended
+        with pre-image frames) so the snapshots keep reading the state of the
+        tree as of when they were opened. The WAL file itself is only
+        discarded after the tree file has been fsynced, so a crash in the
+        middle of the checkpoint is repaired by replaying the WAL at the next
+        open.
+        """
+        wal = self._wal
+        if wal is None:
+            return
         logger.info('Performing checkpoint of %s', self._filename)
-        for page, page_data in self._wal.checkpoint():
-            self._write_page_in_tree(page, page_data, fsync=False)
+        if wal._not_committed_pages:
+            logger.warning('Checkpoint with uncommitted data, discarding it')
+
+        pages = wal.committed_page_numbers()
+
+        segment = None
+        if pages and self._snapshots:
+            preimages = dict()
+            for page in pages:
+                if page == 0:
+                    # Snapshots never read the metadata page, they captured
+                    # the root pages when they opened
+                    continue
+                try:
+                    preimages[page] = self._read_page(page)
+                except ReachedEndOfFile:
+                    # The page was created after the last checkpoint, there
+                    # is no previous version to save
+                    pass
+            segment = wal.retire(preimages, self._next_segment_id)
+            self._segments[segment.id] = segment
+            self._next_segment_id += 1
+
+        for page in pages:
+            self._write_page_in_tree(page, wal.read_committed_page(page),
+                                     fsync=False)
         fsync_file_and_dir(self._fd.fileno(), self._dir_fd)
+
+        if segment is None:
+            wal.discard()
+
         if reopen_wal:
             self._wal = WAL(self._filename, self._tree_conf.page_size)
+        else:
+            self._wal = None
+
+    def _gc_segments(self):
+        """Discard the segments no open snapshot can still need."""
+        if self._snapshots:
+            min_first_segment = min(s._first_segment_id
+                                    for s in self._snapshots)
+        else:
+            min_first_segment = self._next_segment_id
+        for segment_id in list(self._segments):
+            if segment_id < min_first_segment:
+                self._segments.pop(segment_id).discard()
+
+    def _delete_stale_segments(self):
+        """Remove segment files left over by a previous process.
+
+        Snapshots never survive a process restart, so the segments kept for
+        them are pure garbage once the file is reopened.
+        """
+        for path in glob.glob(self._filename + '-wal.seg-*'):
+            try:
+                os.unlink(path)
+            except FileNotFoundError:
+                pass
 
     def _read_page(self, page: int) -> bytes:
         start = page * self._tree_conf.page_size
         stop = start + self._tree_conf.page_size
         assert stop - start == self._tree_conf.page_size
-        return read_from_file(self._fd, start, stop)
+        with self._fd_lock:
+            return read_from_file(self._fd, start, stop)
 
     def _write_page_in_tree(self, page: int, data: Union[bytes, bytearray],
                             fsync: bool=True):
@@ -337,8 +462,9 @@ class FileMemory:
         To be used during checkpoints and other non-standard uses.
         """
         assert len(data) == self._tree_conf.page_size
-        self._fd.seek(page * self._tree_conf.page_size)
-        write_to_file(self._fd, self._dir_fd, data, fsync=fsync)
+        with self._fd_lock:
+            self._fd.seek(page * self._tree_conf.page_size)
+            write_to_file(self._fd, self._dir_fd, data, fsync=fsync)
 
     def __repr__(self):
         return '<FileMemory: {}>'.format(self._filename)
@@ -348,11 +474,14 @@ class FrameType(enum.Enum):
     PAGE = 1
     COMMIT = 2
     ROLLBACK = 3
+    # Previous version of a tree page, saved for open snapshots when the WAL
+    # is retired into a segment during a checkpoint. Ignored during recovery.
+    PREIMAGE = 4
 
 
 class WAL:
 
-    __slots__ = ['filename', '_fd', '_dir_fd', '_page_size',
+    __slots__ = ['filename', '_fd', '_dir_fd', '_page_size', '_lock',
                  '_committed_pages', '_not_committed_pages', 'needs_recovery']
 
     FRAME_HEADER_LENGTH = (
@@ -363,6 +492,7 @@ class WAL:
         self.filename = filename + '-wal'
         self._fd, self._dir_fd = open_file_in_dir(self.filename)
         self._page_size = page_size
+        self._lock = threading.Lock()
         self._committed_pages = dict()
         self._not_committed_pages = dict()
 
@@ -376,26 +506,50 @@ class WAL:
             self.needs_recovery = True
             self._load_wal()
 
-    def checkpoint(self):
-        """Transfer the modified data back to the tree and close the WAL."""
-        if self._not_committed_pages:
-            logger.warning('Closing WAL with uncommitted data, discarding it')
+    def committed_page_numbers(self) -> list:
+        """The page numbers with committed frames, in commit order."""
+        return list(self._committed_pages)
 
-        fsync_file_and_dir(self._fd.fileno(), self._dir_fd)
+    def read_committed_page(self, page: int) -> bytes:
+        return self.read_at(self._committed_pages[page], self._page_size)
 
-        for page, page_start in self._committed_pages.items():
-            page_data = read_from_file(
-                self._fd,
-                page_start,
-                page_start + self._page_size
-            )
-            yield page, page_data
+    def read_at(self, start: int, length: int) -> bytes:
+        """Read raw bytes from the WAL file, safe against concurrent writes."""
+        with self._lock:
+            return read_from_file(self._fd, start, start + length)
 
-        self._fd.close()
-        os.unlink(self.filename)
+    def retire(self, preimages: Dict[int, bytes],
+               segment_id: int) -> 'Segment':
+        """Turn the WAL into a read-only segment kept for open snapshots.
+
+        The pre-images (previous versions of tree pages the checkpoint is
+        about to overwrite) are appended to the file, then the file is
+        renamed aside. The returned Segment keeps serving both the committed
+        frames and the pre-images until no snapshot needs it anymore.
+        """
+        preimage_index = dict()
+        for page, page_data in preimages.items():
+            preimage_index[page] = self._add_frame(FrameType.PREIMAGE,
+                                                   page, page_data)
+        segment_filename = '{}.seg-{}'.format(self.filename, segment_id)
+        os.rename(self.filename, segment_filename)
+        return Segment(segment_id, segment_filename, self, preimage_index)
+
+    def discard(self):
+        """Close the WAL and remove its file."""
+        try:
+            os.unlink(self.filename)
+        except FileNotFoundError:
+            pass
         if self._dir_fd is not None:
             os.fsync(self._dir_fd)
+        self._close()
+
+    def _close(self):
+        self._fd.close()
+        if self._dir_fd is not None:
             os.close(self._dir_fd)
+            self._dir_fd = None
 
     def _create_header(self):
         data = self._page_size.to_bytes(OTHERS_BYTES, ENDIAN)
@@ -411,6 +565,8 @@ class WAL:
             try:
                 self._load_next_frame()
             except ReachedEndOfFile:
+                # The last frame was only partially written, the batch it
+                # belonged to never committed: ignore it
                 break
         if self._not_committed_pages:
             logger.warning('WAL has uncommitted data, discarding it')
@@ -428,7 +584,7 @@ class WAL:
         )
 
         frame_type = FrameType(frame_type)
-        if frame_type is FrameType.PAGE:
+        if frame_type in (FrameType.PAGE, FrameType.PREIMAGE):
             self._fd.seek(stop + self._page_size)
 
         self._index_frame(frame_type, page, stop)
@@ -441,28 +597,36 @@ class WAL:
             self._not_committed_pages = dict()
         elif frame_type is FrameType.ROLLBACK:
             self._not_committed_pages = dict()
+        elif frame_type is FrameType.PREIMAGE:
+            # Only meaningful to snapshots of a previous process, ignore
+            pass
         else:
             assert False
 
     def _add_frame(self, frame_type: FrameType, page: Optional[int]=None,
-                   page_data: Optional[bytes]=None):
-        if frame_type is FrameType.PAGE and (not page or not page_data):
+                   page_data: Optional[bytes]=None) -> int:
+        if frame_type in (FrameType.PAGE, FrameType.PREIMAGE) and (
+                page is None or not page_data):
             raise ValueError('PAGE frame without page data')
         if page_data and len(page_data) != self._page_size:
             raise ValueError('Page data is different from page size')
-        if not page:
+        if page is None:
             page = 0
-        if frame_type is not FrameType.PAGE:
+        if frame_type not in (FrameType.PAGE, FrameType.PREIMAGE):
             page_data = b''
         data = (
             frame_type.value.to_bytes(FRAME_TYPE_BYTES, ENDIAN) +
             page.to_bytes(PAGE_REFERENCE_BYTES, ENDIAN) +
             page_data
         )
-        self._fd.seek(0, io.SEEK_END)
-        write_to_file(self._fd, self._dir_fd, data,
-                      fsync=frame_type != FrameType.PAGE)
-        self._index_frame(frame_type, page, self._fd.tell() - self._page_size)
+        with self._lock:
+            self._fd.seek(0, io.SEEK_END)
+            write_to_file(self._fd, self._dir_fd, data,
+                          fsync=frame_type in (FrameType.COMMIT,
+                                               FrameType.ROLLBACK))
+            data_start = self._fd.tell() - len(page_data)
+        self._index_frame(frame_type, page, data_start)
+        return data_start
 
     def get_page(self, page: int) -> Optional[bytes]:
         page_start = None
@@ -474,8 +638,7 @@ class WAL:
         if not page_start:
             return None
 
-        return read_from_file(self._fd, page_start,
-                              page_start + self._page_size)
+        return self.read_at(page_start, self._page_size)
 
     def set_page(self, page: int, page_data: bytes):
         self._add_frame(FrameType.PAGE, page, page_data)
@@ -492,3 +655,35 @@ class WAL:
 
     def __repr__(self):
         return '<WAL: {}>'.format(self.filename)
+
+
+class Segment:
+    """A retired WAL file kept alive for open snapshots.
+
+    It serves two kinds of pages to snapshots opened before the checkpoint
+    that created it: the committed frames of the WAL at that time and the
+    pre-images of the tree pages the checkpoint overwrote.
+    """
+
+    __slots__ = ['id', 'filename', '_wal', 'preimage_index']
+
+    def __init__(self, id_: int, filename: str, wal: WAL,
+                 preimage_index: Dict[int, int]):
+        self.id = id_
+        self.filename = filename
+        self._wal = wal
+        self.preimage_index = preimage_index
+
+    def read_preimage(self, page: int) -> bytes:
+        return self._wal.read_at(self.preimage_index[page],
+                                 self._wal._page_size)
+
+    def discard(self):
+        try:
+            os.unlink(self.filename)
+        except FileNotFoundError:
+            pass
+        self._wal._close()
+
+    def __repr__(self):
+        return '<Segment: {}>'.format(self.filename)

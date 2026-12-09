@@ -204,13 +204,43 @@ def test_wal_checkpoint():
     wal.commit()
     wal.set_page(2, b'2' * 64)
 
-    rv = wal.checkpoint()
-    assert list(rv) == [(1, b'1' * 64)]
+    assert wal.committed_page_numbers() == [1]
+    assert wal.read_committed_page(1) == b'1' * 64
 
-    with pytest.raises(ValueError):
-        wal.set_page(3, b'3' * 64)
-
+    wal.discard()
     assert os.path.isfile(filename + '-wal') is False
+
+
+def test_wal_retire():
+    wal = WAL(filename, 64)
+    wal.set_page(1, b'1' * 64)
+    wal.commit()
+
+    segment = wal.retire({2: b'2' * 64}, 0)
+    assert segment.id == 0
+    assert segment.preimage_index.keys() == {2}
+    assert segment.read_preimage(2) == b'2' * 64
+    # The committed frames are still readable through the segment's WAL
+    assert wal.read_committed_page(1) == b'1' * 64
+    assert os.path.isfile(filename + '-wal') is False
+    assert os.path.isfile(filename + '-wal.seg-0') is True
+
+    segment.discard()
+    assert os.path.isfile(filename + '-wal.seg-0') is False
+
+
+def test_wal_recovery_ignores_preimage_frames():
+    wal = WAL(filename, 64)
+    wal.set_page(1, b'1' * 64)
+    wal.commit()
+    wal.retire({2: b'2' * 64}, 0)
+
+    # Simulate a crash after the WAL was retired but before the checkpoint
+    # finished: a new WAL is created on top of the recovered tree
+    wal = WAL(filename, 64)
+    assert wal.needs_recovery is False
+    wal._close()
+    os.unlink(filename + '-wal.seg-0')
 
 
 def test_wal_repr():

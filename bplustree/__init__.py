@@ -1,4 +1,5 @@
-from .tree import BPlusTree
+from .tree import BPlusTree, Snapshot
+from .registry import BatchError
 from .serializer import (
     IntSerializer, StrSerializer, UUIDSerializer, DatetimeUTCSerializer
 )

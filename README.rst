@@ -121,6 +121,27 @@ is heavily inspired by other databases like SQLite.
 If tree doesn't get closed properly (power outage, process killed...) the WAL
 file is merged the next time the tree is opened.
 
+Barcode registry
+---------------
+
+On top of the regular integer keys, a tree can persistently register barcodes
+(case-sensitive non-empty ASCII strings) to its keys and answer scan queries:
+
+.. code:: python
+
+    >>> tree.submit_batch([{'sample': 17, 'barcode': 'A014'}])
+    >>> tree.scan('A014')
+    (17, b'foo')
+    >>> with tree.snapshot() as snap:
+    ...     snap.scan('A014')   # consistent read transaction
+
+Batches of register/rebind/unbind operations (optionally with content
+replacements) are applied atomically, conflicts are judged on the final
+ownership of the whole batch so two samples can swap barcodes in one batch,
+and read transactions keep seeing the state of the tree as of when they were
+opened, even across checkpoints. See ``docs/BARCODE_REGISTRY.md`` for the
+full API and semantics.
+
 Performances
 ------------
 
