@@ -12,6 +12,11 @@ from .subscriptions import (
 from .serializer import (
     IntSerializer, StrSerializer, UUIDSerializer, DatetimeUTCSerializer
 )
+from .backup import (
+    BackupError, BackupMismatchError,
+    create_full_backup, create_incremental_backup,
+    restore_full_backup, apply_incremental_backup,
+)
 from .const import VERSION
 
 __version__ = VERSION
@@ -24,5 +29,9 @@ __all__ = [
     'SubscriptionNotFound', 'CommitRecord', 'SampleChange',
     'validate_subscription_name', 'SUBSCRIPTION_NAME_MAX_BYTES',
     'IntSerializer', 'StrSerializer', 'UUIDSerializer',
-    'DatetimeUTCSerializer', '__version__',
+    'DatetimeUTCSerializer',
+    'BackupError', 'BackupMismatchError',
+    'create_full_backup', 'create_incremental_backup',
+    'restore_full_backup', 'apply_incremental_backup',
+    '__version__',
 ]

@@ -18,6 +18,34 @@ from .const import (
 logger = getLogger(__name__)
 
 
+#: Magic prefix of the backup identity marker stored at the tail of the
+#: metadata page. The marker records which logical backup state the file
+#: currently holds so the disaster-recovery routines can refuse an
+#: increment built on a different full backup.
+BACKUP_MARKER_MAGIC = b'BPT-BKP1'
+BACKUP_MARKER_ID_BYTES = 16
+BACKUP_MARKER_LENGTH = len(BACKUP_MARKER_MAGIC) + BACKUP_MARKER_ID_BYTES
+
+
+def encode_backup_marker(backup_id: bytes) -> bytes:
+    """Serialize the backup identity marker written at the page tail."""
+    if len(backup_id) != BACKUP_MARKER_ID_BYTES:
+        raise ValueError('Backup id must be {} bytes'.format(
+            BACKUP_MARKER_ID_BYTES))
+    return BACKUP_MARKER_MAGIC + backup_id
+
+
+def parse_backup_marker(data) -> Optional[bytes]:
+    """Return the backup id carried by a metadata page, or None.
+
+    Databases that have never been restored have a zeroed marker region.
+    """
+    region = bytes(data[-BACKUP_MARKER_LENGTH:])
+    if not region.startswith(BACKUP_MARKER_MAGIC):
+        return None
+    return region[len(BACKUP_MARKER_MAGIC):]
+
+
 class ReachedEndOfFile(Exception):
     """Read a file until its end."""
 
@@ -93,6 +121,9 @@ class FakeCache:
     def __setitem__(self, key, value):
         pass
 
+    def pop(self, k, default=None):
+        return default
+
     def clear(self):
         pass
 
@@ -103,7 +134,7 @@ class FileMemory:
                  '_fd', '_dir_fd', '_wal', 'last_page',
                  '_freelist_start_page', '_root_node_page', '_registry_roots',
                  '_snapshots', '_segments', '_next_segment_id',
-                 '_pins', '_online_seq']
+                 '_pins', '_online_seq', '_backup_id']
 
     def __init__(self, filename: str, tree_conf: TreeConf,
                  cache_size: int=512):
@@ -136,6 +167,11 @@ class FileMemory:
         # in the metadata page and used by drafts to detect online changes
         # made after a draft was created.
         self._online_seq = 0
+
+        # Persistent identity of the logical backup state this file holds,
+        # stored at the tail of the metadata page. None for databases that
+        # were never restored from a backup.
+        self._backup_id = None
 
         # Root pages of the barcode registry trees ('b2s': barcode -> sample,
         # 's2b': sample -> barcode), the per-sample version tree ('ver'), the
@@ -393,6 +429,9 @@ class FileMemory:
         self._registry_roots['csub'] = int.from_bytes(
             data[end_evi_root_page:end_csub_root_page], ENDIAN
         )
+        # Backup identity marker at the very tail of the page (zeroed on
+        # databases that have never been restored)
+        self._backup_id = parse_backup_marker(data)
         self._tree_conf = TreeConf(
             page_size, order, key_size, value_size, self._tree_conf.serializer
         )
@@ -410,13 +449,28 @@ class FileMemory:
         Files written before the barcode registry existed have zeros in the
         registry root fields, which reads back as "registry not created yet".
         The same zeroed extension covers the version/publish trees, the
-        online sequence counter and the subscription trees.
+        online sequence counter and the subscription trees. The backup
+        identity marker at the tail of the page is preserved across these
+        rewrites so ordinary writes on a restored database never lose the
+        identity its increments are matched against.
         """
         if root_node_page is not None:
             self._root_node_page = root_node_page
 
         if tree_conf is not None:
             self._tree_conf = tree_conf
+
+        if self._backup_id is None:
+            # No in-memory marker yet: keep whatever the previously
+            # committed metadata page carried (typically nothing)
+            existing = self._wal.get_page(0) if self._wal else None
+            if not existing:
+                try:
+                    existing = self._read_page(0)
+                except ReachedEndOfFile:
+                    existing = None
+            if existing:
+                self._backup_id = parse_backup_marker(existing)
 
         header = (
             self._root_node_page.to_bytes(PAGE_REFERENCE_BYTES, ENDIAN) +
@@ -440,8 +494,39 @@ class FileMemory:
                                                   ENDIAN)
         )
         assert len(header) == 56
-        data = header + bytes(self._tree_conf.page_size - len(header))
+        # The backup identity marker lives at the tail of the metadata page
+        # and is preserved across every ordinary metadata rewrite, so it
+        # commits and checkpoints together with the state it identifies.
+        if self._backup_id is None:
+            marker = bytes(BACKUP_MARKER_LENGTH)
+        else:
+            marker = encode_backup_marker(self._backup_id)
+        padding_length = (
+            self._tree_conf.page_size - len(header) - len(marker)
+        )
+        assert padding_length >= 0
+        data = header + bytes(padding_length) + marker
         self._wal.set_page(0, data)
+
+    def set_backup_id(self, backup_id: Optional[bytes],
+                      roots: Optional[dict]=None):
+        """Record the logical backup identity of this file's current state.
+
+        Must be called inside a write transaction; like every metadata
+        change it is committed or rolled back together with the enclosing
+        WAL transaction. `roots` optionally switches the main and registry
+        root pages in the same metadata write, which is how an increment
+        replay commits its new tree roots together with its new identity.
+        """
+        if backup_id is not None and len(backup_id) != BACKUP_MARKER_ID_BYTES:
+            raise ValueError('Backup id must be {} bytes'.format(
+                BACKUP_MARKER_ID_BYTES))
+        if roots is not None:
+            self._root_node_page = roots['main']
+            self._registry_roots['b2s'] = roots['b2s']
+            self._registry_roots['s2b'] = roots['s2b']
+        self._backup_id = None if backup_id is None else bytes(backup_id)
+        self.set_metadata(None, None)
 
     def _restore_metadata_after_rollback(self):
         """Restore the in-memory metadata to the last committed state."""
@@ -455,6 +540,12 @@ class FileMemory:
                 'csub': 0,
             }
             self._online_seq = 0
+            self._backup_id = None
+
+    @property
+    def backup_id(self) -> Optional[bytes]:
+        """Backup identity of the current state, or None for native files."""
+        return self._backup_id
 
     def close(self):
         if self._fd.closed:

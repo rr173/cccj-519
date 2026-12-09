@@ -211,6 +211,51 @@ rerunnable verification (``pytest tests/test_subscriptions.py
 tests/test_subscriptions_crash.py`` and
 ``python3 scripts/verify_subscriptions.py all``).
 
+Backup and disaster recovery
+----------------------------
+
+A read transaction can be turned into a self-contained full backup while the
+source library keeps serving writes, and a later read transaction can be turned
+into a small increment built on that full backup:
+
+.. code:: python
+
+    from bplustree import (
+        create_full_backup, create_incremental_backup,
+        restore_full_backup, apply_incremental_backup,
+    )
+
+    with tree.snapshot() as snap:
+        create_full_backup(snap, '/transfer/full')
+    # the source keeps committing batches and merging its WAL ...
+    with tree.snapshot() as later_snap:
+        create_incremental_backup(
+            later_snap, '/transfer/full', '/transfer/inc')
+
+At the standby site, with no access to any source-side file::
+
+    restore_full_backup('/transfer/full', '/standby/samples.db')
+    apply_incremental_backup('/transfer/inc', '/standby/samples.db')
+
+Backups only cover the online library: sample numbers, exact content bytes
+(including overflow pages) and barcode ownerships, including later inserts,
+content replacements, barcode swaps and unbindings. Drafts, subscriptions and
+their progress are not delivered. A backup always reflects the exact state of
+the read transaction it was built from; writes committed afterwards never enter
+it. Each restored database carries the identity of its base backup, so an
+increment built on a different full backup is rejected (``BackupMismatchError``)
+before anything is written, leaving the standby fully openable and readable.
+An increment is replayed in one WAL transaction: a crash with a partial WAL tail
+or partially merged data pages reopens into either the complete base state or
+the complete target state, confirmed increments survive the reopen, and
+resubmitting the same increment is idempotent. In the verified 2048-sample /
+32 KiB scenario (8 content replacements, one barcode swap, one unbind, one new
+sample) the whole increment stays well below the 8 MiB budget, at about
+0.35 MiB. See ``docs/BACKUP_RECOVERY.md`` for the full API and recovery
+semantics, and rerun ``pytest tests/test_backup.py
+tests/test_backup_crash.py`` or
+``python3 scripts/verify_backup.py all``.
+
 Performances
 ------------
 
