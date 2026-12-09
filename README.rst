@@ -142,6 +142,39 @@ and read transactions keep seeing the state of the tree as of when they were
 opened, even across checkpoints. See ``docs/BARCODE_REGISTRY.md`` for the
 full API and semantics.
 
+Named quality-check drafts
+--------------------------
+
+Reopenable named drafts let a worker try a correction in an isolated
+workspace before publishing it to the live library:
+
+.. code:: python
+
+    tree = BPlusTree('/data/samples.db', order=50, value_size=32)
+    draft = tree.create_draft('night-shift-1')  # unique name, starts now
+    draft.submit_batch([{'sample': 17, 'barcode': 'A014',
+                         'content': b'corrected body'}])
+    draft.scan('A014')        # (17, b'corrected body') -- draft view
+    draft.get(29)             # creation-time body for untouched samples
+
+    # After a restart the same draft is opened by name and keeps its edits;
+    # publishing is atomic, conflict-checked and idempotent:
+    draft = tree.open_draft('night-shift-1')
+    result = draft.publish()  # only samples differing from creation merge
+    draft.publish() == result # the original result is returned again
+
+Drafts are persisted under ``<database>.drafts/`` as small delta databases
+plus durable creation-baseline pre-image segments, so other drafts and later
+online changes never alter a draft's view and the extra disk footprint stays
+bounded by actual churn (the verified 8192-sample / two-draft scenario peaks
+at about +4.5 MiB against a 32 MiB budget). Publishing rejects samples that
+were successfully changed online after draft creation (even if reverted) and
+barcode contention with online samples outside the publish; failures leave
+both the library and the draft unchanged. See ``docs/DRAFTS.md`` for the full
+API, crash-recovery semantics and rerunnable verification
+(``pytest tests/test_drafts.py tests/test_drafts_crash.py`` and
+``python3 scripts/verify_drafts.py all``).
+
 Performances
 ------------
 

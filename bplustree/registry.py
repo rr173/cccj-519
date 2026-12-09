@@ -18,7 +18,10 @@ existed are detected: their samples are simply all unregistered.
 from collections.abc import Mapping
 
 from . import utils
-from .const import ENDIAN, PAGE_REFERENCE_BYTES, TreeConf
+from .const import (
+    ENDIAN, PAGE_REFERENCE_BYTES, USED_KEY_LENGTH_BYTES,
+    USED_VALUE_LENGTH_BYTES, TreeConf
+)
 from .entry import Record, Reference
 from .node import (
     Node, LonelyRootNode, RootNode, InternalNode, LeafNode
@@ -95,6 +98,31 @@ def registry_tree_confs(page_size: int, order: int) -> tuple:
                         SAMPLE_NUMBER_BYTES, BARCODE_MAX_BYTES,
                         IntSerializer())
     return b2s_conf, s2b_conf
+
+
+def small_tree_conf(page_size: int, order: int, key_size: int,
+                    value_size: int, serializer) -> TreeConf:
+    """Build a TreeConf for a small key/value subtree sharing a FileMemory.
+
+    The order is clamped so that full records and references always fit in
+    a page, mirroring :func:`registry_tree_confs` for the version and
+    draft-publish trees.
+    """
+    record_len = (
+        USED_KEY_LENGTH_BYTES + key_size +
+        USED_VALUE_LENGTH_BYTES + value_size + PAGE_REFERENCE_BYTES
+    )
+    ref_len = 2 * PAGE_REFERENCE_BYTES + USED_KEY_LENGTH_BYTES + key_size
+    max_payload = page_size - 4 - PAGE_REFERENCE_BYTES
+
+    def safe_order(record_length, ref_length):
+        return max(3, min(order,
+                          max_payload // record_length + 1,
+                          max_payload // ref_length + 1))
+
+    return TreeConf(page_size,
+                    safe_order(record_len, ref_len),
+                    key_size, value_size, serializer)
 
 
 def descend_page(node: Node, key) -> int:

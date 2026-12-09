@@ -102,7 +102,8 @@ class FileMemory:
     __slots__ = ['_filename', '_tree_conf', '_lock', '_fd_lock', '_cache',
                  '_fd', '_dir_fd', '_wal', 'last_page',
                  '_freelist_start_page', '_root_node_page', '_registry_roots',
-                 '_snapshots', '_segments', '_next_segment_id']
+                 '_snapshots', '_segments', '_next_segment_id',
+                 '_pins', '_online_seq']
 
     def __init__(self, filename: str, tree_conf: TreeConf,
                  cache_size: int=512):
@@ -126,14 +127,28 @@ class FileMemory:
         self._segments = dict()
         self._next_segment_id = 0
 
+        # Persistent quality-check drafts pin the creation-time state of the
+        # database. Each pin keeps every segment whose id is at least its
+        # floor, so the draft baseline stays readable across restarts.
+        self._pins = dict()
+
+        # Monotonic sequence of committed sample-mutating transactions, stored
+        # in the metadata page and used by drafts to detect online changes
+        # made after a draft was created.
+        self._online_seq = 0
+
         # Root pages of the barcode registry trees ('b2s': barcode -> sample,
-        # 's2b': sample -> barcode), 0 means the tree does not exist yet
-        self._registry_roots = {'b2s': 0, 's2b': 0}
+        # 's2b': sample -> barcode), the per-sample version tree ('ver') and
+        # the draft publish-result tree ('pub'); 0 means the tree does not
+        # exist yet
+        self._registry_roots = {'b2s': 0, 's2b': 0, 'ver': 0, 'pub': 0}
 
         self._wal = WAL(filename, tree_conf.page_size)
         if self._wal.needs_recovery:
             self.perform_checkpoint(reopen_wal=True)
-        self._delete_stale_segments()
+        # Note: stale segment files are reclaimed by the DraftManager once
+        # the BPlusTree is fully constructed, because persistent draft pins
+        # must survive a restart while segments of dead snapshots must not.
 
         # Get the next available page
         self._fd.seek(0, io.SEEK_END)
@@ -314,6 +329,22 @@ class FileMemory:
         self._registry_roots['s2b'] = int.from_bytes(
             data[end_b2s_root_page:end_s2b_root_page], ENDIAN
         )
+        # Extended metadata (zeroed in databases written before drafts):
+        #   [end_s2b_root_page : +4]  version tree root
+        #   [+4 : +12]                global online mutation sequence (u64)
+        #   [+12 : +16]               draft publish-result tree root
+        end_ver_root_page = end_s2b_root_page + PAGE_REFERENCE_BYTES
+        self._registry_roots['ver'] = int.from_bytes(
+            data[end_s2b_root_page:end_ver_root_page], ENDIAN
+        )
+        end_online_seq = end_ver_root_page + 8
+        self._online_seq = int.from_bytes(
+            data[end_ver_root_page:end_online_seq], ENDIAN
+        )
+        end_pub_root_page = end_online_seq + PAGE_REFERENCE_BYTES
+        self._registry_roots['pub'] = int.from_bytes(
+            data[end_online_seq:end_pub_root_page], ENDIAN
+        )
         self._tree_conf = TreeConf(
             page_size, order, key_size, value_size, self._tree_conf.serializer
         )
@@ -330,6 +361,8 @@ class FileMemory:
 
         Files written before the barcode registry existed have zeros in the
         registry root fields, which reads back as "registry not created yet".
+        The same zeroed extension covers the version/publish trees and the
+        online sequence counter.
         """
         if root_node_page is not None:
             self._root_node_page = root_node_page
@@ -337,8 +370,7 @@ class FileMemory:
         if tree_conf is not None:
             self._tree_conf = tree_conf
 
-        length = 4 * PAGE_REFERENCE_BYTES + 4 * OTHERS_BYTES
-        data = (
+        header = (
             self._root_node_page.to_bytes(PAGE_REFERENCE_BYTES, ENDIAN) +
             self._tree_conf.page_size.to_bytes(OTHERS_BYTES, ENDIAN) +
             self._tree_conf.order.to_bytes(OTHERS_BYTES, ENDIAN) +
@@ -349,8 +381,14 @@ class FileMemory:
                                                  ENDIAN) +
             self._registry_roots['s2b'].to_bytes(PAGE_REFERENCE_BYTES,
                                                  ENDIAN) +
-            bytes(self._tree_conf.page_size - length)
+            self._registry_roots['ver'].to_bytes(PAGE_REFERENCE_BYTES,
+                                                 ENDIAN) +
+            int(self._online_seq).to_bytes(8, ENDIAN) +
+            self._registry_roots['pub'].to_bytes(PAGE_REFERENCE_BYTES,
+                                                 ENDIAN)
         )
+        assert len(header) == 48
+        data = header + bytes(self._tree_conf.page_size - len(header))
         self._wal.set_page(0, data)
 
     def _restore_metadata_after_rollback(self):
@@ -362,6 +400,9 @@ class FileMemory:
             self._freelist_start_page = 0
             self._registry_roots['b2s'] = 0
             self._registry_roots['s2b'] = 0
+            self._registry_roots['ver'] = 0
+            self._registry_roots['pub'] = 0
+            self._online_seq = 0
 
     def close(self):
         if self._fd.closed:
@@ -395,12 +436,12 @@ class FileMemory:
         pages = wal.committed_page_numbers()
 
         segment = None
-        if pages and self._snapshots:
+        if pages and (self._snapshots or self._pins):
             preimages = dict()
             for page in pages:
                 if page == 0:
-                    # Snapshots never read the metadata page, they captured
-                    # the root pages when they opened
+                    # Snapshots and draft baselines captured the root pages
+                    # when they opened/created, they never read page 0
                     continue
                 try:
                     preimages[page] = self._read_page(page)
@@ -426,10 +467,11 @@ class FileMemory:
             self._wal = None
 
     def _gc_segments(self):
-        """Discard the segments no open snapshot can still need."""
-        if self._snapshots:
-            min_first_segment = min(s._first_segment_id
-                                    for s in self._snapshots)
+        """Discard the segments no open snapshot or draft pin can need."""
+        keep_floors = [s._first_segment_id for s in self._snapshots]
+        keep_floors.extend(pin.floor for pin in self._pins.values())
+        if keep_floors:
+            min_first_segment = min(keep_floors)
         else:
             min_first_segment = self._next_segment_id
         for segment_id in list(self._segments):
@@ -533,6 +575,10 @@ class WAL:
                                                    page, page_data)
         segment_filename = '{}.seg-{}'.format(self.filename, segment_id)
         os.rename(self.filename, segment_filename)
+        # The pre-image frames were written without per-frame fsync; flush
+        # the retired file and the directory (which persists the rename)
+        # before the checkpoint starts overwriting tree pages.
+        fsync_file_and_dir(self._fd.fileno(), self._dir_fd)
         return Segment(segment_id, segment_filename, self, preimage_index)
 
     def discard(self):
@@ -658,32 +704,107 @@ class WAL:
 
 
 class Segment:
-    """A retired WAL file kept alive for open snapshots.
+    """A retired WAL file kept alive for snapshots and draft baselines.
 
-    It serves two kinds of pages to snapshots opened before the checkpoint
+    It serves two kinds of pages to readers anchored before the checkpoint
     that created it: the committed frames of the WAL at that time and the
     pre-images of the tree pages the checkpoint overwrote.
+
+    The reader is either the live :class:`WAL` object that retired the file
+    (same process) or a :class:`SegmentReader` reopened after a restart.
     """
 
-    __slots__ = ['id', 'filename', '_wal', 'preimage_index']
+    __slots__ = ['id', 'filename', '_reader', 'preimage_index']
 
-    def __init__(self, id_: int, filename: str, wal: WAL,
+    def __init__(self, id_: int, filename: str, reader,
                  preimage_index: Dict[int, int]):
         self.id = id_
         self.filename = filename
-        self._wal = wal
+        self._reader = reader
         self.preimage_index = preimage_index
 
     def read_preimage(self, page: int) -> bytes:
-        return self._wal.read_at(self.preimage_index[page],
-                                 self._wal._page_size)
+        return self._reader.read_at(self.preimage_index[page],
+                                    self._reader._page_size)
 
     def discard(self):
         try:
             os.unlink(self.filename)
         except FileNotFoundError:
             pass
-        self._wal._close()
+        self._reader._close()
 
     def __repr__(self):
         return '<Segment: {}>'.format(self.filename)
+
+
+class SegmentReader:
+    """Read-only access to a retired segment file after a process restart.
+
+    Its frame layout is identical to a WAL file (4-byte page-size header,
+    then frames of a 5-byte header plus a page for PAGE/PREIMAGE frames).
+    A truncated tail frame (crash while the segment was being written) is
+    ignored, exactly like a partial WAL frame during recovery.
+    """
+
+    __slots__ = ['filename', '_page_size', '_lock', '_fd']
+
+    def __init__(self, filename: str, page_size: int):
+        self.filename = filename
+        self._page_size = page_size
+        self._lock = threading.Lock()
+        self._fd = open(filename, mode='rb', buffering=0)
+
+    def read_at(self, start: int, length: int) -> bytes:
+        with self._lock:
+            return read_from_file(self._fd, start, start + length)
+
+    def scan_preimages(self) -> Dict[int, int]:
+        """Return ``{page: offset_of_preimage_page_data}`` for valid frames."""
+        index = dict()
+        with self._lock:
+            header_data = read_from_file(self._fd, 0, OTHERS_BYTES)
+            assert int.from_bytes(header_data, ENDIAN) == self._page_size
+            while True:
+                start = self._fd.tell()
+                try:
+                    frame_header = read_from_file(
+                        self._fd, start, start + WAL.FRAME_HEADER_LENGTH)
+                except ReachedEndOfFile:
+                    break
+                if len(frame_header) < WAL.FRAME_HEADER_LENGTH:
+                    break
+                frame_type_int = int.from_bytes(
+                    frame_header[0:FRAME_TYPE_BYTES], ENDIAN)
+                page = int.from_bytes(
+                    frame_header[FRAME_TYPE_BYTES:
+                                 FRAME_TYPE_BYTES + PAGE_REFERENCE_BYTES],
+                    ENDIAN)
+                try:
+                    frame_type = FrameType(frame_type_int)
+                except ValueError:
+                    break
+                data_start = start + WAL.FRAME_HEADER_LENGTH
+                if frame_type in (FrameType.PAGE, FrameType.PREIMAGE):
+                    try:
+                        read_from_file(self._fd, data_start,
+                                       data_start + self._page_size)
+                    except ReachedEndOfFile:
+                        # Truncated page data: this frame never landed fully
+                        break
+                    if frame_type is FrameType.PREIMAGE:
+                        index[page] = data_start
+                    self._fd.seek(data_start + self._page_size)
+                # COMMIT/ROLLBACK frames carry no page data; the header read
+                # already left the descriptor right after the frame header.
+        return index
+
+    def _close(self):
+        if not self._fd.closed:
+            self._fd.close()
+
+    def close(self):
+        self._close()
+
+    def __repr__(self):
+        return '<SegmentReader: {}>'.format(self.filename)

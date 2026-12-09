@@ -163,3 +163,11 @@ python3 scripts/verify_stress.py all
   快照关闭后删除，进程重启时一律清理。
 * 合并先把 WAL 页写回树文件并 fsync，然后才废弃 WAL，因此合并中途
   崩溃可由重放 WAL 完整修复。
+
+## 相关功能：具名质检草稿
+
+在条码登记之上，库还提供可重开的具名质检草稿（隔离试改、按名重开、
+冲突检测后原子发布、幂等结果、崩溃恢复与 32 MiB 磁盘预算验证），
+完整用法与复跑命令见 [`DRAFTS.md`](DRAFTS.md)；测试入口为
+`tests/test_drafts.py`、`tests/test_drafts_crash.py` 与
+`scripts/verify_drafts.py all`。

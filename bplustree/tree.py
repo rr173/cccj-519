@@ -11,9 +11,13 @@ from .node import (
 )
 from .registry import (
     BatchError, MISSING, TOMBSTONE, RegistryTree, descend_page,
-    normalize_batch, registry_tree_confs, validate_barcode
+    normalize_batch, registry_tree_confs, small_tree_conf,
+    validate_barcode, SAMPLE_NUMBER_BYTES,
 )
-from .serializer import Serializer, IntSerializer
+from .drafts import (
+    DraftManager, DraftConflictError, DRAFT_NAME_MAX_BYTES,
+)
+from .serializer import Serializer, IntSerializer, StrSerializer
 
 
 logger = getLogger(__name__)
@@ -24,13 +28,16 @@ class BPlusTree:
     __slots__ = ['_filename', '_tree_conf', '_mem',
                  '_is_open', 'LonelyRootNode', 'RootNode', 'InternalNode',
                  'LeafNode', 'OverflowNode', 'Record', 'Reference',
-                 '_b2s_conf', '_s2b_conf', '_b2s', '_s2b']
+                 '_b2s_conf', '_s2b_conf', '_b2s', '_s2b',
+                 '_ver_conf', '_pub_conf', '_ver', '_pub', '_drafts',
+                 '_track_online_versions']
 
     # ######################### Public API ################################
 
     def __init__(self, filename: str, page_size: int= 4096, order: int=100,
                  key_size: int=8, value_size: int=32, cache_size: int=64,
-                 serializer: Optional[Serializer]=None):
+                 serializer: Optional[Serializer]=None,
+                 _manage_drafts: bool=True, _track_versions: bool=True):
         self._filename = filename
         self._tree_conf = TreeConf(
             page_size, order, key_size, value_size,
@@ -52,9 +59,30 @@ class BPlusTree:
         )
         self._b2s = RegistryTree(self._mem, self._b2s_conf, 'b2s')
         self._s2b = RegistryTree(self._mem, self._s2b_conf, 's2b')
+        # Per-sample last-modification sequence (draft staleness checks) and
+        # draft-name -> successful publish sequence (idempotent publish)
+        self._ver_conf = small_tree_conf(
+            self._tree_conf.page_size, self._tree_conf.order,
+            SAMPLE_NUMBER_BYTES, SAMPLE_NUMBER_BYTES, IntSerializer())
+        self._pub_conf = small_tree_conf(
+            self._tree_conf.page_size, self._tree_conf.order,
+            DRAFT_NAME_MAX_BYTES, SAMPLE_NUMBER_BYTES, StrSerializer())
+        self._ver = RegistryTree(self._mem, self._ver_conf, 'ver')
+        self._pub = RegistryTree(self._mem, self._pub_conf, 'pub')
         self._is_open = True
+        # The online library tracks per-sample modification sequences for
+        # draft conflict checks; private draft delta databases do not.
+        self._track_online_versions = _track_versions
+        # Loads persisted named drafts and adopts their durable baseline
+        # segments. Delta draft databases are opened with _manage_drafts=False
+        # so construction does not recurse into another manager.
+        self._drafts = DraftManager(self) if _manage_drafts else None
 
     def close(self):
+        # Close private draft delta databases before the online memory, so
+        # their WALs are merged and their files released cleanly.
+        if self._drafts is not None:
+            self._drafts.close_all()
         with self._mem.write_transaction:
             if not self._is_open:
                 logger.info('Tree is already closed')
@@ -88,39 +116,46 @@ class BPlusTree:
                         otherwise a ValueError is raised.
         """
         if not isinstance(value, bytes):
-            ValueError('Values must be bytes objects')
+            raise ValueError('Values must be bytes objects')
 
         with self._mem.write_transaction:
-            node = self._search_in_tree(key, self._root_node)
+            self._insert_unlocked(key, value, replace)
 
-            # Check if a record with the key already exists
-            try:
-                existing_record = node.get_entry(key)
-            except ValueError:
-                pass
-            else:
-                if not replace:
-                    raise ValueError('Key {} already exists'.format(key))
+    def _insert_unlocked(self, key, value: bytes, replace=False):
+        """Body of :meth:`insert`, caller must hold the write transaction."""
+        node = self._search_in_tree(key, self._root_node)
 
-                self._replace_record_value(existing_record, value)
-                self._mem.set_node(node)
-                return
+        # Check if a record with the key already exists
+        try:
+            existing_record = node.get_entry(key)
+        except ValueError:
+            pass
+        else:
+            if not replace:
+                raise ValueError('Key {} already exists'.format(key))
 
-            if len(value) <= self._tree_conf.value_size:
-                record = self.Record(key, value=value)
-            else:
-                # Record values exceeding the max value_size must be placed
-                # into overflow pages
-                first_overflow_page = self._create_overflow(value)
-                record = self.Record(key, value=None,
-                                     overflow_page=first_overflow_page)
+            old_value = self._get_value_from_record(existing_record)
+            self._replace_record_value(existing_record, value)
+            self._mem.set_node(node)
+            if old_value != value and self._track_online_versions:
+                self._bump_online_versions([key])
+            return
 
-            if node.can_add_entry:
-                node.insert_entry(record)
-                self._mem.set_node(node)
-            else:
-                node.insert_entry(record)
-                self._split_leaf(node)
+        if len(value) <= self._tree_conf.value_size:
+            record = self.Record(key, value=value)
+        else:
+            # Record values exceeding the max value_size must be placed
+            # into overflow pages
+            first_overflow_page = self._create_overflow(value)
+            record = self.Record(key, value=None,
+                                 overflow_page=first_overflow_page)
+
+        if node.can_add_entry:
+            node.insert_entry(record)
+            self._mem.set_node(node)
+        else:
+            node.insert_entry(record)
+            self._split_leaf(node)
 
     def batch_insert(self, iterable: Iterable):
         """Insert many elements in the tree at once.
@@ -305,10 +340,15 @@ class BPlusTree:
                     raise BatchError(
                         'Unknown sample {}'.format(op.sample))
             self._check_barcode_conflicts(ops)
+            changed_samples = set()
             for op in ops:
                 if op.content is not MISSING:
-                    self._replace_content_unlocked(op.sample, op.content)
-            self._apply_barcode_ops(ops)
+                    old_content = self._get_unlocked(op.sample)
+                    if old_content != op.content:
+                        self._replace_content_unlocked(op.sample, op.content)
+                        changed_samples.add(op.sample)
+            changed_samples.update(self._apply_barcode_ops(ops))
+            self._bump_online_versions(changed_samples)
 
     def snapshot(self) -> 'Snapshot':
         """Open a read transaction on the current state of the tree.
@@ -597,8 +637,11 @@ class BPlusTree:
                 'Barcode {!r} is already registered to sample {}'.format(
                     barcode, owner))
 
-    def _apply_barcode_ops(self, ops: list):
-        """Apply the barcode changes of an already validated batch."""
+    def _apply_barcode_ops(self, ops: list) -> list:
+        """Apply the barcode changes of an already validated batch.
+
+        Returns the sample numbers whose binding actually changed.
+        """
         changed = list()
         for op in ops:
             if op.barcode is MISSING:
@@ -619,6 +662,126 @@ class BPlusTree:
             if new is not None:
                 self._b2s.set(new.decode('ascii'),
                               sample.to_bytes(8, ENDIAN))
+        return [sample for sample, _, _ in changed]
+
+    # ############## Online change tracking and draft publish #############
+
+    def _ensure_version_tree(self):
+        """Create the per-sample version tree if absent. Caller holds write."""
+        if not self._mem._registry_roots['ver']:
+            self._ver.initialize()
+
+    def _ensure_publish_tree(self):
+        """Create the publish-result tree if absent. Caller holds write."""
+        if not self._mem._registry_roots['pub']:
+            self._pub.initialize()
+
+    def _bump_online_versions(self, changed_samples):
+        """Advance the global sequence and stamp every changed sample.
+
+        All writes happen inside the enclosing write transaction, so the
+        sequence counter, version tree and the sample/barcode changes commit
+        or roll back together. No-op calls (empty set) leave the sequence
+        untouched.
+        """
+        if not changed_samples or not self._track_online_versions:
+            return
+        self._ensure_version_tree()
+        seq = self._mem._online_seq + 1
+        self._mem._online_seq = seq
+        seq_bytes = seq.to_bytes(SAMPLE_NUMBER_BYTES, ENDIAN)
+        for sample in changed_samples:
+            self._ver.set(sample, seq_bytes)
+        self._mem.set_metadata(None, None)
+
+    def get_draft_publish_seq(self, name: str) -> Optional[int]:
+        """The committed publish sequence of a draft name, or None."""
+        value = self._pub.get(name)
+        if value is None:
+            return None
+        return int.from_bytes(value, ENDIAN)
+
+    def _commit_draft_publish(self, name: str, ops: list,
+                              created_seq: int) -> int:
+        """Atomically merge a draft's diff into the online library.
+
+        `ops` is a list of normalized :class:`BatchOp` covering exactly the
+        samples that differ from the draft creation state. All validation
+        runs before any mutation so a rejection leaves the transaction (and
+        therefore the online library and the draft) untouched. The publish
+        outcome is recorded in the `pub` tree inside the same WAL commit,
+        which makes publish idempotent and recoverable after a crash.
+        """
+        with self._mem.write_transaction:
+            # --- Validation, read-only -----------------------------------
+            for op in ops:
+                if not self._exists_unlocked(op.sample):
+                    raise BatchError(
+                        'Unknown sample {} during draft publish'.format(
+                            op.sample))
+
+            for op in ops:
+                version_value = self._ver.get(op.sample)
+                if version_value is not None:
+                    last_changed = int.from_bytes(version_value, ENDIAN)
+                    if last_changed > created_seq:
+                        raise DraftConflictError(
+                            'Sample {} was successfully changed online after '
+                            'draft {!r} was created (the change may have been '
+                            'reverted); refusing to publish'.format(
+                                op.sample, name))
+
+            # Final-ownership check against the CURRENT online state: this
+            # allows the publish batch's own swaps while rejecting barcodes
+            # contended by online samples not participating in the publish.
+            try:
+                self._check_barcode_conflicts(ops)
+            except BatchError as exc:
+                raise DraftConflictError(str(exc)) from exc
+
+            # --- Apply the whole correction in this one transaction ------
+            self._ensure_registry()
+            self._ensure_version_tree()
+            self._ensure_publish_tree()
+
+            changed_samples = set()
+            for op in ops:
+                if op.content is not MISSING:
+                    old_content = self._get_unlocked(op.sample)
+                    if old_content != op.content:
+                        self._replace_content_unlocked(op.sample,
+                                                       op.content)
+                        changed_samples.add(op.sample)
+            changed_samples.update(self._apply_barcode_ops(ops))
+            self._bump_online_versions(changed_samples)
+
+            seq = self._mem._online_seq
+            self._pub.set(name, seq.to_bytes(SAMPLE_NUMBER_BYTES, ENDIAN))
+            self._mem.set_metadata(None, None)
+            return seq
+
+    # ####################### Named draft API #############################
+
+    def create_draft(self, name: str):
+        """Create a new named quality-check draft from the current state.
+
+        The draft starts from the committed library state at this moment and
+        is persisted under ``<database>.drafts/``; it can be reopened by
+        name after a process restart with :meth:`open_draft`.
+        """
+        return self._drafts.create(name)
+
+    def open_draft(self, name: str):
+        """Reopen an existing named draft, including after a restart."""
+        return self._drafts.open(name)
+
+    def list_draft_names(self) -> list:
+        """The names of all drafts known to this library, sorted."""
+        return self._drafts.names()
+
+    def draft_exists(self, name: str) -> bool:
+        """Whether a draft with `name` exists."""
+        return self._drafts.exists(name)
 
 
 class Snapshot:
