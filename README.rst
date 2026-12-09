@@ -175,6 +175,42 @@ API, crash-recovery semantics and rerunnable verification
 (``pytest tests/test_drafts.py tests/test_drafts_crash.py`` and
 ``python3 scripts/verify_drafts.py all``).
 
+Commit-stream subscriptions
+---------------------------
+
+Two independent consumers, such as the reporting and archiving programs, can
+each register a named subscription and redeliver every effective online
+commit they have not confirmed yet, even when a sample was overwritten many
+times while a subscriber was offline:
+
+.. code:: python
+
+    report = tree.register_subscription('report')
+    archive = tree.register_subscription('archive')
+    for record in report.pull(max_records=100):
+        print(record.position)          # stable across checkpoints/restarts
+        for change in record.changes:   # samples actually created/changed
+            change.sample               # sample number
+            change.content              # exact full content after the commit
+            change.barcode              # None when unbound
+        report.acknowledge(record.position)   # pulling never advances progress
+
+Registration starts after every commit already visible; reopening the same
+name resumes its own saved progress independently of every other subscriber.
+Acknowledgements are cumulative, never go backwards and reject positions that
+do not exist yet. New inserts and overwrites, batch inserts, online registry
+batches and successful draft publishes all appear on the stream; rejected or
+no-op operations, unpublished draft edits and repeated publishes of an already
+published draft do not. A barcode swap of two samples in one batch is delivered
+as a single commit. Confirmed event payloads are reclaimed into the page
+freelist once every subscriber has confirmed them, so history stays bounded by
+the slowest subscriber's lag: the verified 8-sample, 32 KiB, 128-round scenario
+peaks at about +1.05 MiB against a 12 MiB budget. See
+``docs/SUBSCRIPTIONS.md`` for the full API, crash-recovery semantics and
+rerunnable verification (``pytest tests/test_subscriptions.py
+tests/test_subscriptions_crash.py`` and
+``python3 scripts/verify_subscriptions.py all``).
+
 Performances
 ------------
 

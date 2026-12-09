@@ -138,10 +138,13 @@ class FileMemory:
         self._online_seq = 0
 
         # Root pages of the barcode registry trees ('b2s': barcode -> sample,
-        # 's2b': sample -> barcode), the per-sample version tree ('ver') and
-        # the draft publish-result tree ('pub'); 0 means the tree does not
-        # exist yet
-        self._registry_roots = {'b2s': 0, 's2b': 0, 'ver': 0, 'pub': 0}
+        # 's2b': sample -> barcode), the per-sample version tree ('ver'), the
+        # draft publish-result tree ('pub'), the subscription event index
+        # ('evi') and the subscription state tree ('csub'); 0 means the tree
+        # does not exist yet.
+        self._registry_roots = {
+            'b2s': 0, 's2b': 0, 'ver': 0, 'pub': 0, 'evi': 0, 'csub': 0,
+        }
 
         self._wal = WAL(filename, tree_conf.page_size)
         if self._wal.needs_recovery:
@@ -195,6 +198,39 @@ class FileMemory:
         self._insert_in_freelist(node.page)
 
     def del_page(self, page: int):
+        self._insert_in_freelist(page)
+
+    def set_raw_page(self, page: int, data: bytes):
+        """Persist a raw (non-node) page, such as an event payload chain.
+
+        Raw pages bypass the node cache and the node deserializer, but still
+        go through the WAL so they take part in the surrounding transaction
+        and in checkpoints exactly like node pages.
+        """
+        assert len(data) == self._tree_conf.page_size
+        self._wal.set_page(page, data)
+        # The page may have been served as a node before it was recycled;
+        # never let the cache hand back that stale node afterwards.
+        try:
+            self._cache.pop(page, None)
+        except TypeError:
+            # FakeCache does not implement pop, and never caches anyway
+            pass
+
+    def get_raw_page(self, page: int) -> bytes:
+        """Read a raw page, honoring the committed WAL if it was rewritten."""
+        data = self._wal.get_page(page) if self._wal is not None else None
+        if not data:
+            data = self._read_page(page)
+        assert len(data) == self._tree_conf.page_size
+        return data
+
+    def del_raw_page(self, page: int):
+        """Return a raw page to the freelist and drop any cached copy."""
+        try:
+            self._cache.pop(page, None)
+        except TypeError:
+            pass
         self._insert_in_freelist(page)
 
     @property
@@ -345,6 +381,18 @@ class FileMemory:
         self._registry_roots['pub'] = int.from_bytes(
             data[end_online_seq:end_pub_root_page], ENDIAN
         )
+        # Subscription extension (zeroed in databases written before
+        # subscriptions): [end_pub_root_page : +4] event index root,
+        # [+4 : +8] subscription state root. Missing bytes read as zero,
+        # meaning the subscription trees have not been created yet.
+        end_evi_root_page = end_pub_root_page + PAGE_REFERENCE_BYTES
+        self._registry_roots['evi'] = int.from_bytes(
+            data[end_pub_root_page:end_evi_root_page], ENDIAN
+        )
+        end_csub_root_page = end_evi_root_page + PAGE_REFERENCE_BYTES
+        self._registry_roots['csub'] = int.from_bytes(
+            data[end_evi_root_page:end_csub_root_page], ENDIAN
+        )
         self._tree_conf = TreeConf(
             page_size, order, key_size, value_size, self._tree_conf.serializer
         )
@@ -361,8 +409,8 @@ class FileMemory:
 
         Files written before the barcode registry existed have zeros in the
         registry root fields, which reads back as "registry not created yet".
-        The same zeroed extension covers the version/publish trees and the
-        online sequence counter.
+        The same zeroed extension covers the version/publish trees, the
+        online sequence counter and the subscription trees.
         """
         if root_node_page is not None:
             self._root_node_page = root_node_page
@@ -385,9 +433,13 @@ class FileMemory:
                                                  ENDIAN) +
             int(self._online_seq).to_bytes(8, ENDIAN) +
             self._registry_roots['pub'].to_bytes(PAGE_REFERENCE_BYTES,
-                                                 ENDIAN)
+                                                 ENDIAN) +
+            self._registry_roots['evi'].to_bytes(PAGE_REFERENCE_BYTES,
+                                                 ENDIAN) +
+            self._registry_roots['csub'].to_bytes(PAGE_REFERENCE_BYTES,
+                                                  ENDIAN)
         )
-        assert len(header) == 48
+        assert len(header) == 56
         data = header + bytes(self._tree_conf.page_size - len(header))
         self._wal.set_page(0, data)
 
@@ -398,10 +450,10 @@ class FileMemory:
         except ValueError:
             self._root_node_page = 0
             self._freelist_start_page = 0
-            self._registry_roots['b2s'] = 0
-            self._registry_roots['s2b'] = 0
-            self._registry_roots['ver'] = 0
-            self._registry_roots['pub'] = 0
+            self._registry_roots = {
+                'b2s': 0, 's2b': 0, 'ver': 0, 'pub': 0, 'evi': 0,
+                'csub': 0,
+            }
             self._online_seq = 0
 
     def close(self):

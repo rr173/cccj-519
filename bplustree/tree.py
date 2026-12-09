@@ -17,6 +17,7 @@ from .registry import (
 from .drafts import (
     DraftManager, DraftConflictError, DRAFT_NAME_MAX_BYTES,
 )
+from .subscriptions import SubscriptionManager, Subscription
 from .serializer import Serializer, IntSerializer, StrSerializer
 
 
@@ -30,7 +31,7 @@ class BPlusTree:
                  'LeafNode', 'OverflowNode', 'Record', 'Reference',
                  '_b2s_conf', '_s2b_conf', '_b2s', '_s2b',
                  '_ver_conf', '_pub_conf', '_ver', '_pub', '_drafts',
-                 '_track_online_versions']
+                 '_track_online_versions', '_subscriptions']
 
     # ######################### Public API ################################
 
@@ -77,6 +78,10 @@ class BPlusTree:
         # segments. Delta draft databases are opened with _manage_drafts=False
         # so construction does not recurse into another manager.
         self._drafts = DraftManager(self) if _manage_drafts else None
+        # Named commit-stream subscriptions only exist on the online library;
+        # private draft delta databases never publish an event stream.
+        self._subscriptions = (
+            SubscriptionManager(self) if _manage_drafts else None)
 
     def close(self):
         # Close private draft delta databases before the online memory, so
@@ -137,8 +142,10 @@ class BPlusTree:
             old_value = self._get_value_from_record(existing_record)
             self._replace_record_value(existing_record, value)
             self._mem.set_node(node)
-            if old_value != value and self._track_online_versions:
-                self._bump_online_versions([key])
+            if old_value != value:
+                # Existing sample: stamp its version (draft conflict checks)
+                # and publish the change on the subscription stream.
+                self._commit_online_change([key], stamp_versions=True)
             return
 
         if len(value) <= self._tree_conf.value_size:
@@ -157,6 +164,15 @@ class BPlusTree:
             node.insert_entry(record)
             self._split_leaf(node)
 
+        # A brand new sample is itself an online change that subscribers must
+        # receive, including its current barcode binding (usually none). The
+        # subscription stream is specific to integer sample keys; generic
+        # trees keyed by UUIDs or strings simply have none. New samples are
+        # not version-stamped because draft conflict detection only applies
+        # to samples that already existed when the draft was created.
+        if isinstance(key, int) and not isinstance(key, bool):
+            self._commit_online_change([key], stamp_versions=False)
+
     def batch_insert(self, iterable: Iterable):
         """Insert many elements in the tree at once.
 
@@ -166,9 +182,11 @@ class BPlusTree:
         manually inserting in a loop.
         """
         node = None
+        inserted_keys = []
         with self._mem.write_transaction:
 
             for key, value in iterable:
+                inserted_keys.append(key)
 
                 if node is None:
                     node = self._search_in_tree(key, self._root_node)
@@ -199,6 +217,16 @@ class BPlusTree:
 
             if node is not None:
                 self._mem.set_node(node)
+
+            # The whole batch is one online commit on the subscription
+            # stream, which only applies to integer sample keys. Batched
+            # samples are all new, so they do not get version stamps.
+            sample_keys = [
+                key for key in inserted_keys
+                if isinstance(key, int) and not isinstance(key, bool)
+            ]
+            if sample_keys:
+                self._commit_online_change(sample_keys, stamp_versions=False)
 
     def get(self, key, default=None) -> bytes:
         with self._mem.read_transaction:
@@ -348,7 +376,7 @@ class BPlusTree:
                         self._replace_content_unlocked(op.sample, op.content)
                         changed_samples.add(op.sample)
             changed_samples.update(self._apply_barcode_ops(ops))
-            self._bump_online_versions(changed_samples)
+            self._commit_online_change(changed_samples)
 
     def snapshot(self) -> 'Snapshot':
         """Open a read transaction on the current state of the tree.
@@ -676,23 +704,39 @@ class BPlusTree:
         if not self._mem._registry_roots['pub']:
             self._pub.initialize()
 
-    def _bump_online_versions(self, changed_samples):
-        """Advance the global sequence and stamp every changed sample.
+    def _commit_online_change(self, changed_samples, stamp_versions=True):
+        """Commit one effective online change on every auxiliary stream.
 
-        All writes happen inside the enclosing write transaction, so the
-        sequence counter, version tree and the sample/barcode changes commit
-        or roll back together. No-op calls (empty set) leave the sequence
-        untouched.
+        Advances the global modification sequence, optionally stamps the
+        per-sample version tree (used for draft conflict detection; only
+        samples that already existed can be stamped meaningfully) and appends
+        one event to the subscription stream, all inside the enclosing write
+        transaction. The sequence counter, the version tree, the event
+        payload and the sample/barcode changes therefore commit or roll back
+        together. No-op calls (empty set) leave the sequence untouched.
         """
-        if not changed_samples or not self._track_online_versions:
+        if not changed_samples:
             return
-        self._ensure_version_tree()
-        seq = self._mem._online_seq + 1
-        self._mem._online_seq = seq
-        seq_bytes = seq.to_bytes(SAMPLE_NUMBER_BYTES, ENDIAN)
-        for sample in changed_samples:
-            self._ver.set(sample, seq_bytes)
-        self._mem.set_metadata(None, None)
+        changed_samples = sorted(set(changed_samples))
+        # Every effective online change advances the global sequence, even
+        # when it does not stamp the per-sample version tree (new samples),
+        # so subscription event positions stay dense and monotonic.
+        if self._track_online_versions:
+            seq = self._mem._online_seq + 1
+            self._mem._online_seq = seq
+            if stamp_versions:
+                self._ensure_version_tree()
+                seq_bytes = seq.to_bytes(SAMPLE_NUMBER_BYTES, ENDIAN)
+                for sample in changed_samples:
+                    self._ver.set(sample, seq_bytes)
+            self._mem.set_metadata(None, None)
+        if self._subscriptions is not None:
+            self._subscriptions.record_event(
+                self._mem._online_seq, changed_samples)
+
+    def _bump_online_versions(self, changed_samples):
+        """Deprecated alias kept for internal compatibility."""
+        self._commit_online_change(changed_samples)
 
     def get_draft_publish_seq(self, name: str) -> Optional[int]:
         """The committed publish sequence of a draft name, or None."""
@@ -753,7 +797,7 @@ class BPlusTree:
                                                        op.content)
                         changed_samples.add(op.sample)
             changed_samples.update(self._apply_barcode_ops(ops))
-            self._bump_online_versions(changed_samples)
+            self._commit_online_change(changed_samples)
 
             seq = self._mem._online_seq
             self._pub.set(name, seq.to_bytes(SAMPLE_NUMBER_BYTES, ENDIAN))
@@ -782,6 +826,41 @@ class BPlusTree:
     def draft_exists(self, name: str) -> bool:
         """Whether a draft with `name` exists."""
         return self._drafts.exists(name)
+
+    # ###################### Commit stream subscriptions ##################
+
+    def register_subscription(self, name: str) -> 'Subscription':
+        """Register a named subscription to the online commit stream.
+
+        The subscription receives every effective online commit *after* the
+        ones already committed at registration time. Each name is an
+        independent consumer with its own confirmation progress; registering
+        an existing name raises :class:`SubscriptionError`, use
+        :meth:`open_subscription` to resume it instead.
+        """
+        if self._subscriptions is None:
+            raise ValueError(
+                'This database does not manage subscriptions')
+        return self._subscriptions.register(name)
+
+    def open_subscription(self, name: str) -> 'Subscription':
+        """Reopen a registered subscription, resuming its saved progress."""
+        if self._subscriptions is None:
+            raise ValueError(
+                'This database does not manage subscriptions')
+        return self._subscriptions.open(name)
+
+    def subscription_exists(self, name: str) -> bool:
+        """Whether a subscription with `name` is registered."""
+        if self._subscriptions is None:
+            return False
+        return self._subscriptions.exists(name)
+
+    def list_subscription_names(self) -> list:
+        """All registered subscription names, sorted."""
+        if self._subscriptions is None:
+            return []
+        return self._subscriptions.names()
 
 
 class Snapshot:
